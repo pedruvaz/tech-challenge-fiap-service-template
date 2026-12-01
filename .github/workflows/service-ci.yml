@@ -1,0 +1,269 @@
+# Workflow reutilizável de CI/CD dos microsserviços (KAN-87).
+#
+# Como chamar (no repositório do serviço, arquivo .github/workflows/ci.yml):
+#
+#   jobs:
+#     ci:
+#       name: CI
+#       uses: pedruvaz/tech-challenge-fiap-service-template/.github/workflows/service-ci.yml@main
+#       with:
+#         service-name: billing-service
+#       secrets: inherit
+#       permissions:
+#         contents: read
+#         id-token: write
+#
+# Jobs:
+#   Lint                    eslint sem --fix.
+#   Build                   npm run build.
+#   Testes                  test:cov (o threshold de 80% fica no jest config e
+#                           falha o job), test:e2e e, se o package.json tiver o
+#                           script, test:bdd. Sobe coverage/ como artifact.
+#   Build da imagem Docker  docker build sem push (buildx, cache gha).
+#   SonarCloud              depende de Testes. Sem SONAR_TOKEN emite um aviso e
+#                           passa. Com token, roda a análise e falha se o
+#                           Quality Gate reprovar.
+#   Push para o ECR         só em push na main, com deploy=true e AWS_ROLE_ARN
+#                           definido. Autentica por OIDC (sem chave estática) e
+#                           publica as tags <sha> e latest.
+#   Deploy no EKS           kubectl apply do k8s-dir, set image para a tag <sha>
+#                           e espera o rollout.
+#
+# Status checks: o job chamador se chama `CI`, então no GitHub (e nos rulesets)
+# os checks aparecem como:
+#   CI / Lint
+#   CI / Build
+#   CI / Testes
+#   CI / Build da imagem Docker
+#   CI / SonarCloud
+# (Push para o ECR e Deploy no EKS só rodam na main e não devem ser exigidos.)
+#
+# Configuração no repositório chamador:
+#   Secret    SONAR_TOKEN          (opcional; sem ele o SonarCloud é pulado)
+#   Variables SONAR_ORGANIZATION, SONAR_PROJECT_KEY
+#             AWS_ROLE_ARN         (role assumida por OIDC; sem ela não há push/deploy)
+#             AWS_REGION           (default us-east-1)
+#             ECR_REPOSITORY       (default = service-name)
+#             EKS_CLUSTER_NAME
+#             K8S_NAMESPACE        (default tech-challenge)
+#
+# `vars` e `github.*` são resolvidos no contexto do repositório chamador.
+name: Service CI
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: Nome do serviço (Deployment, container e repositório ECR)
+        type: string
+        required: true
+      k8s-dir:
+        description: Diretório com os manifestos Kubernetes
+        type: string
+        default: k8s
+      deploy:
+        description: Publica no ECR e implanta no EKS quando for push na main
+        type: boolean
+        default: true
+    secrets:
+      SONAR_TOKEN:
+        required: false
+    outputs:
+      image:
+        description: URI da imagem publicada no ECR (vazio se não houve push)
+        value: ${{ jobs.push.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # `npm run lint` usa --fix; no CI só checa
+      - run: npx eslint "{src,test}/**/*.ts"
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+  testes:
+    name: Testes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Unitários com cobertura (threshold no jest config)
+        run: npm run test:cov
+      - name: E2E
+        run: npm run test:e2e
+      - name: Detecta script test:bdd
+        id: bdd
+        run: |
+          if node -e 'process.exit(require("./package.json").scripts?.["test:bdd"] ? 0 : 1)'; then
+            echo "existe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "existe=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: BDD
+        if: steps.bdd.outputs.existe == 'true'
+        run: npm run test:bdd
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+
+  docker:
+    name: Build da imagem Docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ${{ inputs.service-name }}:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  sonar:
+    name: SonarCloud
+    needs: [testes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      # `secrets` não pode ser usado em `if` de job; checa via env.
+      - name: Verifica SONAR_TOKEN
+        id: token
+        run: |
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "::notice::SONAR_TOKEN não definido: análise do SonarCloud pulada."
+            echo "presente=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "presente=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.presente == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: steps.token.outputs.presente == 'true'
+        with:
+          name: coverage
+          path: coverage
+      - uses: SonarSource/sonarqube-scan-action@v5.3.2
+        if: steps.token.outputs.presente == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.sources=src
+            -Dsonar.tests=src,test
+            -Dsonar.test.inclusions=**/*.spec.ts,**/*.e2e-spec.ts
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+            -Dsonar.qualitygate.wait=true
+
+  push:
+    name: Push para o ECR
+    needs: [lint, build, testes, docker, sonar]
+    if: >-
+      inputs.deploy && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Define a imagem
+        id: meta
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY || inputs.service-name }}
+        run: echo "image=$REGISTRY/$REPOSITORY" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy no EKS
+    needs: [push]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NAMESPACE: ${{ vars.K8S_NAMESPACE || 'tech-challenge' }}
+      SERVICE: ${{ inputs.service-name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - name: Configura o kubeconfig
+        env:
+          CLUSTER: ${{ vars.EKS_CLUSTER_NAME }}
+          REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION"
+      - name: Aplica os manifestos
+        env:
+          K8S_DIR: ${{ inputs.k8s-dir }}
+        run: kubectl apply -n "$NAMESPACE" -f "$K8S_DIR"
+      - name: Atualiza a imagem
+        env:
+          IMAGE: ${{ needs.push.outputs.image }}:${{ github.sha }}
+        run: kubectl set image -n "$NAMESPACE" "deployment/$SERVICE" "$SERVICE=$IMAGE"
+      - name: Espera o rollout
+        run: kubectl rollout status -n "$NAMESPACE" "deployment/$SERVICE" --timeout=5m
