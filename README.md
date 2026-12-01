@@ -50,7 +50,7 @@ Crie com `createEnvelope(type, payload, { sagaId, correlationId, version? })`.
 ## Criando um serviço novo a partir do template
 
 1. No GitHub: **Use this template** e crie o repositório do serviço; clone.
-2. `scripts/rename-service.sh <nome-do-servico>` troca `service-template` pelo nome novo em todo o repo (código, k8s, README, workflow).
+2. `scripts/rename-service.sh <nome-do-servico>` troca `service-template` pelo nome novo em todo o repo (código, k8s, README, workflow); o CI passa a usar o workflow compartilhado deste repo (ver CI/CD).
 3. Apague `src/hello` e a linha `HelloModule` do `src/app.module.ts`. É só um exemplo.
 4. Implemente `OutboxStore` e `ProcessedMessageStore` para o banco do serviço e troque os providers no `MessagingModule.forRoot()` (`{ provide: OutboxStore, useClass: PostgresOutboxStore }`). Grave `add` do outbox e `markProcessed` na mesma transação dos efeitos do handler sempre que o banco permitir.
 5. Escreva os handlers (`implements MessageHandler`) e registre-os no módulo do serviço, explicitamente:
@@ -107,6 +107,53 @@ Em testes, `InMemoryMessageBus.published` guarda tudo o que foi publicado e `Out
 ## Branch e CI
 
 - PR obrigatório na `main`, com 1 aprovação e merge por squash.
-- Checks obrigatórios (nomes fixos, não renomeie): `Lint`, `Build`, `Testes`, `Build da imagem Docker`.
-- SonarCloud, push no ECR e deploy no EKS entram pelo workflow reutilizável (KAN-87).
 - Manifestos em `k8s/`; o namespace `tech-challenge` é placeholder, quem define é a plataforma.
+
+## CI/CD
+
+O pipeline vive em `.github/workflows/service-ci.yml`, um workflow reutilizável (`workflow_call`). O `ci.yml` de cada repo só o chama, num job chamado `CI`. Os serviços criados pelo `scripts/rename-service.sh` passam a apontar para a cópia deste repo (`pedruvaz/tech-challenge-fiap-service-template/.github/workflows/service-ci.yml@main`) e apagam a local, então uma correção no pipeline vale para todos.
+
+Jobs:
+
+| Job | O que faz |
+| --- | --- |
+| `Lint` | `eslint` sem `--fix` |
+| `Build` | `npm run build` |
+| `Testes` | `test:cov` (falha abaixo de 80%), `test:e2e` e `test:bdd` se o script existir; sobe `coverage/` |
+| `Build da imagem Docker` | `docker build` sem push |
+| `SonarCloud` | análise com Quality Gate obrigatório; sem `SONAR_TOKEN` é pulado com um aviso |
+| `Push para o ECR` | só em push na `main`, com `AWS_ROLE_ARN` definido; OIDC, tags `<sha>` e `latest` |
+| `Deploy no EKS` | `kubectl apply`, `set image` para o `<sha>` e `rollout status` |
+
+### Status checks
+
+Por causa do job chamador `CI`, os checks aparecem assim:
+
+- `CI / Lint`
+- `CI / Build`
+- `CI / Testes`
+- `CI / Build da imagem Docker`
+- `CI / SonarCloud`
+
+Os rulesets da `main` de cada repo precisam passar a exigir esses nomes (em vez de `Lint`, `Build`, `Testes`, `Build da imagem Docker`). Isso é configuração do GitHub e não é feita por este repo. `Push para o ECR` e `Deploy no EKS` só rodam na `main`; não os exija.
+
+### Variáveis e secrets (no repo do serviço)
+
+| Tipo | Nome | Observação |
+| --- | --- | --- |
+| Secret | `SONAR_TOKEN` | opcional; sem ele o SonarCloud é pulado |
+| Variable | `SONAR_ORGANIZATION`, `SONAR_PROJECT_KEY` | necessárias com o token |
+| Variable | `AWS_ROLE_ARN` | role assumida por OIDC; sem ela não há push nem deploy |
+| Variable | `AWS_REGION` | default `us-east-1` |
+| Variable | `ECR_REPOSITORY` | default = `service-name` |
+| Variable | `EKS_CLUSTER_NAME` | cluster do deploy |
+| Variable | `K8S_NAMESPACE` | default `tech-challenge` |
+
+Inputs do workflow: `service-name` (obrigatório), `k8s-dir` (default `k8s`) e `deploy` (default `true`).
+
+### Ligando Sonar e deploy num serviço
+
+1. Rode o `scripts/rename-service.sh`; o `ci.yml` já sai chamando o workflow compartilhado.
+2. Sonar: importe o repo no SonarCloud, desligue a análise automática, crie o secret `SONAR_TOKEN` e as variables `SONAR_ORGANIZATION` e `SONAR_PROJECT_KEY`.
+3. Deploy: crie o repositório no ECR, uma role do IAM com trust para o OIDC do GitHub (restrita a este repo e à `main`) com permissão de ECR e EKS, mapeie a role no cluster (access entry/`aws-auth`) e configure `AWS_ROLE_ARN`, `EKS_CLUSTER_NAME` (e as demais, se fugirem do default).
+4. Atualize o ruleset da `main` para exigir os checks `CI / ...` acima.
